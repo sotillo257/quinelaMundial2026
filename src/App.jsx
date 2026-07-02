@@ -26,6 +26,7 @@ const FLAGS = {
 };
 const flag = (team) => {
   if (!team) return "🏳️";
+  if (/^(Ganador|Perdedor)\s/.test(team)) return "❓";
   if (team.includes("/")) return team.split("/").map((t) => FLAGS[t.trim()] || "").join("");
   return FLAGS[team.trim()] || "⚽";
 };
@@ -45,12 +46,94 @@ const fmtDate = (iso) =>
 const isLocked = (m) => Date.now() >= new Date(m.kickoff).getTime();
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
 
+/* ---------------- estructura del cuadro ----------------
+   Cada cruce a partir de cuartos se alimenta del ganador (W)
+   o perdedor (L) de otro slot. Los octavos son O1..O8 en
+   orden cronológico de kickoff.                            */
+const BRACKET = {
+  C1: { round: "cuartos", home: ["W", "O1"], away: ["W", "O2"] },
+  C2: { round: "cuartos", home: ["W", "O3"], away: ["W", "O4"] },
+  C3: { round: "cuartos", home: ["W", "O5"], away: ["W", "O6"] },
+  C4: { round: "cuartos", home: ["W", "O7"], away: ["W", "O8"] },
+  S1: { round: "semifinal", home: ["W", "C1"], away: ["W", "C2"] },
+  S2: { round: "semifinal", home: ["W", "C3"], away: ["W", "C4"] },
+  TP: { round: "tercer_puesto", home: ["L", "S1"], away: ["L", "S2"] },
+  F: { round: "final", home: ["W", "S1"], away: ["W", "S2"] },
+};
+const SLOT_ORDER = ["C1", "C2", "C3", "C4", "S1", "S2", "TP", "F"];
+const placeholderFor = ([type, slot]) => `${type === "W" ? "Ganador" : "Perdedor"} ${slot}`;
+const isPlaceholder = (t) => /^(Ganador|Perdedor)\s[A-Z]+\d*$/.test(t || "");
+
+const matchWinner = (m) => {
+  if (!m || m.status !== "finished" || m.home_score == null) return null;
+  if (m.home_score > m.away_score) return m.home_team;
+  if (m.away_score > m.home_score) return m.away_team;
+  return m.advances === "home" ? m.home_team : m.advances === "away" ? m.away_team : null;
+};
+const matchLoser = (m) => {
+  const w = matchWinner(m);
+  return w ? (w === m.home_team ? m.away_team : m.home_team) : null;
+};
+const predWinner = (pr, home, away) => {
+  if (!pr || pr.home_score == null || pr.away_score == null) return null;
+  if (pr.home_score > pr.away_score) return home;
+  if (pr.away_score > pr.home_score) return away;
+  return pr.advances === "home" ? home : pr.advances === "away" ? away : null;
+};
+
+/* Cuadro personal: a partir de los pronósticos de un participante
+   deduce quién juega cada cruce de su quiniela.               */
+function buildMyBracket(userId, data) {
+  const bySlot = Object.fromEntries(data.matches.filter((m) => m.slot).map((m) => [m.slot, m]));
+  const myPred = (matchId) =>
+    data.predictions.find((x) => x.participant_id === userId && x.match_id === matchId);
+  const res = {};
+  for (const m of data.matches.filter((x) => x.round === "octavos" && x.slot)) {
+    const winner = predWinner(myPred(m.id), m.home_team, m.away_team);
+    res[m.slot] = {
+      home: m.home_team, away: m.away_team, winner,
+      loser: winner ? (winner === m.home_team ? m.away_team : m.home_team) : null,
+    };
+  }
+  for (const slot of SLOT_ORDER) {
+    const def = BRACKET[slot];
+    const m = bySlot[slot];
+    if (!m) continue;
+    const src = ([type, ref]) => (res[ref] ? (type === "W" ? res[ref].winner : res[ref].loser) : null);
+    const home = src(def.home);
+    const away = src(def.away);
+    const pr = myPred(m.id);
+    const stale = !!(pr && home && away && (pr.home_team !== home || pr.away_team !== away));
+    const winner = home && away && pr && !stale ? predWinner(pr, home, away) : null;
+    res[slot] = {
+      home, away, winner, stale,
+      loser: winner ? (winner === home ? away : home) : null,
+    };
+  }
+  return res;
+}
+
 /* ---------------- puntuación ----------------
    5 pts → resultado exacto (y clasificado correcto si hubo empate)
    3 pts → aciertas quién pasa (o el marcador exacto fallando penales)
    0 pts → el resto                                            */
 function pointsFor(pred, m) {
   if (!m || m.status !== "finished" || m.home_score == null) return null;
+  // Rondas del cuadro (cuartos en adelante): el pronóstico guarda los
+  // equipos que el participante puso en SU cruce; se compara contra el real.
+  if (pred.home_team && pred.away_team && m.round !== "octavos") {
+    const realW = matchWinner(m);
+    const predW = predWinner(pred, pred.home_team, pred.away_team);
+    const advOk = !!(realW && predW && realW === predW);
+    const exact =
+      (pred.home_team === m.home_team && pred.away_team === m.away_team &&
+        pred.home_score === m.home_score && pred.away_score === m.away_score) ||
+      (pred.home_team === m.away_team && pred.away_team === m.home_team &&
+        pred.home_score === m.away_score && pred.away_score === m.home_score);
+    if (exact && advOk) return 5;
+    if (exact || advOk) return 3;
+    return 0;
+  }
   const exact = pred.home_score === m.home_score && pred.away_score === m.away_score;
   const realAdv = m.home_score > m.away_score ? "home" : m.away_score > m.home_score ? "away" : m.advances;
   const predAdv = pred.home_score > pred.away_score ? "home" : pred.away_score > pred.home_score ? "away" : pred.advances;
@@ -62,21 +145,33 @@ function pointsFor(pred, m) {
 
 /* ---------------- capa de datos ---------------- */
 const seedMatches = [
-  ["Paraguay", "Francia", "2026-07-04T20:00:00Z"],
-  ["Canadá", "Marruecos", "2026-07-04T16:00:00Z"],
-  ["Brasil", "Noruega", "2026-07-05T19:00:00Z"],
-  ["México", "Inglaterra", "2026-07-05T23:00:00Z"],
-  ["Bélgica", "Estados Unidos", "2026-07-06T20:00:00Z"],
-  ["España/Austria", "Portugal/Croacia", "2026-07-06T16:00:00Z"],
-  ["Suiza/Argelia", "Colombia/Ghana", "2026-07-07T19:00:00Z"],
-  ["Australia/Egipto", "Argentina/Cabo Verde", "2026-07-07T22:00:00Z"],
-].map(([h, a, k]) => ({
-  id: uid(), round: "octavos", home_team: h, away_team: a,
+  ["O1", "Canadá", "Marruecos", "2026-07-04T16:00:00Z"],
+  ["O2", "Paraguay", "Francia", "2026-07-04T20:00:00Z"],
+  ["O3", "Brasil", "Noruega", "2026-07-05T19:00:00Z"],
+  ["O4", "México", "Inglaterra", "2026-07-05T23:00:00Z"],
+  ["O5", "España/Austria", "Portugal/Croacia", "2026-07-06T16:00:00Z"],
+  ["O6", "Bélgica", "Estados Unidos", "2026-07-06T20:00:00Z"],
+  ["O7", "Suiza/Argelia", "Colombia/Ghana", "2026-07-07T19:00:00Z"],
+  ["O8", "Australia/Egipto", "Argentina/Cabo Verde", "2026-07-07T22:00:00Z"],
+].map(([s, h, a, k]) => ({
+  id: uid(), round: "octavos", slot: s, home_team: h, away_team: a,
   kickoff: k, home_score: null, away_score: null, advances: null, status: "scheduled",
 }));
 
+const BRACKET_KICKOFFS = {
+  C1: "2026-07-09T20:00:00Z", C2: "2026-07-10T20:00:00Z",
+  C3: "2026-07-11T16:00:00Z", C4: "2026-07-11T20:00:00Z",
+  S1: "2026-07-14T20:00:00Z", S2: "2026-07-15T20:00:00Z",
+  TP: "2026-07-18T17:00:00Z", F: "2026-07-19T19:00:00Z",
+};
+const seedBracket = SLOT_ORDER.map((slot) => ({
+  id: uid(), round: BRACKET[slot].round, slot,
+  home_team: placeholderFor(BRACKET[slot].home), away_team: placeholderFor(BRACKET[slot].away),
+  kickoff: BRACKET_KICKOFFS[slot], home_score: null, away_score: null, advances: null, status: "scheduled",
+}));
+
 function makeDemoApi() {
-  const db = { participants: [], matches: seedMatches, predictions: [] };
+  const db = { participants: [], matches: [...seedMatches, ...seedBracket], predictions: [] };
   const d1 = { id: uid(), name: "Jesús", pin: "1111", paid: true };
   const d2 = { id: uid(), name: "Adriana", pin: "2222", paid: true };
   const d3 = { id: uid(), name: "Carlos", pin: "3333", paid: false };
@@ -169,6 +264,33 @@ function makeSupabaseApi() {
 }
 
 const api = SUPABASE_URL && SUPABASE_ANON_KEY ? makeSupabaseApi() : makeDemoApi();
+
+/* Cuadro real: cuando terminan los partidos que alimentan un cruce,
+   rellena automáticamente sus equipos con los ganadores/perdedores. */
+async function propagateBracket() {
+  const d = await api.load();
+  const bySlot = Object.fromEntries(d.matches.filter((m) => m.slot).map((m) => [m.slot, m]));
+  for (const slot of SLOT_ORDER) {
+    const m = bySlot[slot];
+    if (!m || m.status === "finished") continue;
+    const teamFor = ([type, ref], current) => {
+      const feeder = bySlot[ref];
+      const real = feeder ? (type === "W" ? matchWinner(feeder) : matchLoser(feeder)) : null;
+      if (real) return real;
+      // sin ganador aún: vuelve al placeholder solo si el nombre actual
+      // era un placeholder o venía del propio partido alimentador (reabierto)
+      if (isPlaceholder(current) || !current || (feeder && (current === feeder.home_team || current === feeder.away_team)))
+        return placeholderFor([type, ref]);
+      return current;
+    };
+    const home = teamFor(BRACKET[slot].home, m.home_team);
+    const away = teamFor(BRACKET[slot].away, m.away_team);
+    if (home !== m.home_team || away !== m.away_team) {
+      await api.updateMatch(m.id, { home_team: home, away_team: away });
+      bySlot[slot] = { ...m, home_team: home, away_team: away };
+    }
+  }
+}
 
 /* ---------------- tokens de estilo ---------------- */
 const C = {
@@ -421,10 +543,20 @@ function UserBar({ user, setUser, participants, onRegister, notify }) {
 /* ---------------- partidos + pronósticos ---------------- */
 function Matches({ data, user, reload, notify }) {
   const rounds = ROUNDS.filter(([k]) => data.matches.some((m) => m.round === k));
+  const myBracket = useMemo(
+    () => (user ? buildMyBracket(user.id, data) : null),
+    [user, data]
+  );
   if (!data.matches.length)
     return <p style={{ color: C.dim }}>Aún no hay partidos. Añádelos desde la pestaña Admin.</p>;
   return (
     <div className="space-y-8">
+      {user && (
+        <p className="text-xs -mb-4" style={{ color: C.dim }}>
+          Pronostica los octavos y tu cuadro se irá armando solo: tus ganadores pasan a cuartos,
+          semifinales y final para que dejes la quiniela completa desde ya.
+        </p>
+      )}
       {rounds.map(([key]) => (
         <section key={key}>
           <h2 className="flex items-center gap-3 mb-3 uppercase text-lg font-bold"
@@ -435,22 +567,30 @@ function Matches({ data, user, reload, notify }) {
           </h2>
           <div className="grid gap-3 md:grid-cols-2">
             {data.matches.filter((m) => m.round === key).map((m) => (
-              <MatchCard key={m.id} m={m} data={data} user={user} reload={reload} notify={notify} />
+              <MatchCard key={m.id} m={m} data={data} user={user} reload={reload} notify={notify}
+                         entry={m.slot ? myBracket?.[m.slot] : null} />
             ))}
           </div>
         </section>
       ))}
       <p className="text-xs" style={{ color: C.dim }}>
         Puntos: <strong style={{ color: C.text }}>5</strong> por resultado exacto ·{" "}
-        <strong style={{ color: C.text }}>3</strong> por acertar quién pasa. Los pronósticos se cierran al pitido inicial;
-        los de los demás solo se ven una vez empezado el partido.
+        <strong style={{ color: C.text }}>3</strong> por acertar quién pasa. En cuartos, semis y final
+        puntúas con el equipo que tú metiste en cada cruce: si tu equipo pasa de ronda, sumas.
+        Los pronósticos se cierran al pitido inicial; los de los demás solo se ven una vez empezado el partido.
       </p>
     </div>
   );
 }
 
-function MatchCard({ m, data, user, reload, notify }) {
+function MatchCard({ m, data, user, reload, notify, entry }) {
   const locked = isLocked(m);
+  const isBracket = !!m.slot && m.round !== "octavos";
+  // en rondas del cuadro, cada uno pronostica SU cruce (según sus picks previos)
+  const myHome = isBracket ? entry?.home : m.home_team;
+  const myAway = isBracket ? entry?.away : m.away_team;
+  const ready = !isBracket || (!!myHome && !!myAway);
+  const stale = isBracket && entry?.stale;
   const mine = user ? data.predictions.find((x) => x.participant_id === user.id && x.match_id === m.id) : null;
   const [h, setH] = useState(mine ? String(mine.home_score) : "");
   const [a, setA] = useState(mine ? String(mine.away_score) : "");
@@ -463,9 +603,9 @@ function MatchCard({ m, data, user, reload, notify }) {
   }, [mine?.id, mine?.home_score, mine?.away_score, mine?.advances]);
 
   const draw = h !== "" && a !== "" && Number(h) === Number(a);
-  const dirty = mine
+  const dirty = stale || (mine
     ? Number(h) !== mine.home_score || Number(a) !== mine.away_score || (draw ? adv !== (mine.advances || "") : false)
-    : h !== "" && a !== "";
+    : h !== "" && a !== "");
 
   const save = async () => {
     try {
@@ -476,6 +616,7 @@ function MatchCard({ m, data, user, reload, notify }) {
         participant_id: user.id, match_id: m.id,
         home_score: Number(h), away_score: Number(a),
         advances: draw ? adv : null,
+        ...(isBracket ? { home_team: myHome, away_team: myAway } : {}),
       });
       await reload();
       notify("Pronóstico guardado ✔");
@@ -490,7 +631,15 @@ function MatchCard({ m, data, user, reload, notify }) {
   return (
     <article className="rounded-xl p-4" style={{ background: C.panel, border: `1px solid ${C.chalk}` }}>
       <div className="flex items-center justify-between text-xs mb-2" style={{ color: C.dim }}>
-        <span>{fmtDate(m.kickoff)}</span>
+        <span>
+          {m.slot && (
+            <span className="mr-2 px-1.5 py-0.5 rounded font-bold"
+                  style={{ ...cond, background: "#05130C", color: C.gold, letterSpacing: "0.08em" }}>
+              {m.slot}
+            </span>
+          )}
+          {fmtDate(m.kickoff)}
+        </span>
         {finished ? (
           <span className="font-bold px-2 py-0.5 rounded" style={{ background: "#05130C", color: C.green }}>FINAL</span>
         ) : locked ? (
@@ -517,19 +666,35 @@ function MatchCard({ m, data, user, reload, notify }) {
       )}
 
       {/* mi pronóstico */}
-      {!locked && user && (
+      {!locked && user && !ready && (
+        <p className="mt-3 pt-3 text-xs" style={{ borderTop: `1px dashed ${C.chalk}`, color: C.dim }}>
+          🔒 Pronostica primero la ronda anterior: cuando elijas quién pasa, este cruce se armará
+          solo con tus ganadores.
+        </p>
+      )}
+      {!locked && user && ready && (
         <div className="mt-3 pt-3 flex flex-wrap items-center gap-2" style={{ borderTop: `1px dashed ${C.chalk}` }}>
+          {isBracket && (
+            <div className="w-full text-xs" style={{ color: stale ? C.gold : C.dim }}>
+              Tu cruce: {flag(myHome)} <strong style={{ color: C.text }}>{myHome}</strong> vs{" "}
+              {flag(myAway)} <strong style={{ color: C.text }}>{myAway}</strong>
+              {m.slot === "F" && entry?.winner && !stale && (
+                <> · 🏆 Tu campeón: <strong style={{ color: C.gold }}>{entry.winner}</strong></>
+              )}
+              {stale && " · has cambiado picks anteriores, guarda de nuevo este pronóstico"}
+            </div>
+          )}
           <span className="text-xs" style={{ color: C.dim }}>Mi pronóstico:</span>
-          <ScoreInput value={h} onChange={setH} label={`goles ${m.home_team}`} />
+          <ScoreInput value={h} onChange={setH} label={`goles ${myHome}`} />
           <span style={{ color: C.dim }}>–</span>
-          <ScoreInput value={a} onChange={setA} label={`goles ${m.away_team}`} />
+          <ScoreInput value={a} onChange={setA} label={`goles ${myAway}`} />
           {draw && (
             <select value={adv} onChange={(e) => setAdv(e.target.value)} aria-label="quién pasa en penales"
                     className="px-2 py-1 rounded-md text-xs"
                     style={{ background: C.bg, color: C.text, border: `1px solid ${C.chalk}` }}>
               <option value="">¿Quién pasa?</option>
-              <option value="home">{m.home_team}</option>
-              <option value="away">{m.away_team}</option>
+              <option value="home">{myHome}</option>
+              <option value="away">{myAway}</option>
             </select>
           )}
           <button onClick={save} disabled={!dirty || busy}
@@ -551,11 +716,19 @@ function MatchCard({ m, data, user, reload, notify }) {
           {others.map((pr) => {
             const got = pointsFor(pr, m);
             const color = got === 5 ? C.gold : got === 3 ? C.green : got === 0 ? C.dim : C.text;
+            const withTeams = isBracket && pr.home_team && pr.away_team;
             return (
               <span key={pr.id} className="text-xs px-2 py-1 rounded-md"
                     style={{ background: "#05130C", color, border: `1px solid ${C.chalk}` }}>
-                {nameOf(pr.participant_id)} {pr.home_score}-{pr.away_score}
-                {pr.home_score === pr.away_score && pr.advances ? (pr.advances === "home" ? " →🏠" : " →✈️") : ""}
+                {nameOf(pr.participant_id)}{" "}
+                {withTeams
+                  ? `${flag(pr.home_team)} ${pr.home_score}-${pr.away_score} ${flag(pr.away_team)}`
+                  : `${pr.home_score}-${pr.away_score}`}
+                {pr.home_score === pr.away_score && pr.advances
+                  ? withTeams
+                    ? ` →${flag(pr.advances === "home" ? pr.home_team : pr.away_team)}`
+                    : pr.advances === "home" ? " →🏠" : " →✈️"
+                  : ""}
                 {got != null && <strong> +{got}</strong>}
               </span>
             );
@@ -729,11 +902,13 @@ function AdminMatchRow({ m, reload, notify }) {
         home_score: Number(f.home_score), away_score: Number(f.away_score),
         advances: draw ? f.advances : null, status: "finished",
       });
-      await reload(); notify("Resultado guardado — puntos recalculados");
+      await propagateBracket();
+      await reload(); notify("Resultado guardado — cuadro y puntos actualizados");
     } catch (e) { notify(String(e.message || e)); }
   };
   const reopen = async () => {
     await api.updateMatch(m.id, { home_score: null, away_score: null, advances: null, status: "scheduled" });
+    await propagateBracket();
     await reload(); notify("Partido reabierto");
   };
   const remove = async () => {
