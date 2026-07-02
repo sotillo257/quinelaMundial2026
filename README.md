@@ -2,6 +2,8 @@
 
 Quiniela entre amigos desde los octavos de final. **5€ por participante al bote** — 🥇 80% para el 1º, 🥈 20% para el 2º.
 
+💸 Pago por Bizum al **605701277** (Yaina).
+
 ## Puntuación
 | Acierto | Puntos |
 |---|---|
