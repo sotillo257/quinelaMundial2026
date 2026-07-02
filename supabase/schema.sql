@@ -14,6 +14,8 @@ create table public.quiniela_participants (
 create table public.quiniela_matches (
   id uuid primary key default gen_random_uuid(),
   round text not null check (round in ('octavos','cuartos','semifinal','tercer_puesto','final')),
+  -- posición en el cuadro: O1..O8 (octavos), C1..C4 (cuartos), S1..S2, TP, F
+  slot text unique,
   home_team text not null,
   away_team text not null,
   kickoff timestamptz not null,
@@ -31,6 +33,9 @@ create table public.quiniela_predictions (
   home_score int not null check (home_score >= 0),
   away_score int not null check (away_score >= 0),
   advances text check (advances in ('home','away')),
+  -- en rondas del cuadro (cuartos en adelante) guarda el cruce personal del participante
+  home_team text,
+  away_team text,
   updated_at timestamptz not null default now(),
   unique (participant_id, match_id)
 );
@@ -46,15 +51,24 @@ create policy "anon all quiniela matches" on public.quiniela_matches for all usi
 create policy "anon all quiniela predictions" on public.quiniela_predictions for all using (true) with check (true);
 
 -- ============================================
--- Seed: octavos de final (horarios en UTC, aprox — edítalos desde el panel Admin)
--- 5 cruces confirmados + 3 por definir
+-- Seed: cuadro completo desde octavos (horarios en UTC, aprox — edítalos desde el panel Admin)
+-- Octavos O1..O8 en orden cronológico; el resto se rellena solo:
+-- C1 = ganador O1 vs ganador O2 … · S1 = ganador C1 vs C2 · TP = perdedores de semis · F = final
 -- ============================================
-insert into public.quiniela_matches (round, home_team, away_team, kickoff) values
-('octavos', 'Paraguay', 'Francia', '2026-07-04T20:00:00Z'),
-('octavos', 'Canadá', 'Marruecos', '2026-07-04T16:00:00Z'),
-('octavos', 'Brasil', 'Noruega', '2026-07-05T19:00:00Z'),
-('octavos', 'México', 'Inglaterra', '2026-07-05T23:00:00Z'),
-('octavos', 'Bélgica', 'Estados Unidos', '2026-07-06T20:00:00Z'),
-('octavos', 'España/Austria', 'Portugal/Croacia', '2026-07-06T16:00:00Z'),
-('octavos', 'Suiza/Argelia', 'Colombia/Ghana', '2026-07-07T19:00:00Z'),
-('octavos', 'Australia/Egipto', 'Argentina/Cabo Verde', '2026-07-07T22:00:00Z');
+insert into public.quiniela_matches (round, slot, home_team, away_team, kickoff) values
+('octavos', 'O1', 'Canadá', 'Marruecos', '2026-07-04T16:00:00Z'),
+('octavos', 'O2', 'Paraguay', 'Francia', '2026-07-04T20:00:00Z'),
+('octavos', 'O3', 'Brasil', 'Noruega', '2026-07-05T19:00:00Z'),
+('octavos', 'O4', 'México', 'Inglaterra', '2026-07-05T23:00:00Z'),
+('octavos', 'O5', 'España/Austria', 'Portugal/Croacia', '2026-07-06T16:00:00Z'),
+('octavos', 'O6', 'Bélgica', 'Estados Unidos', '2026-07-06T20:00:00Z'),
+('octavos', 'O7', 'Suiza/Argelia', 'Colombia/Ghana', '2026-07-07T19:00:00Z'),
+('octavos', 'O8', 'Australia/Egipto', 'Argentina/Cabo Verde', '2026-07-07T22:00:00Z'),
+('cuartos', 'C1', 'Ganador O1', 'Ganador O2', '2026-07-09T20:00:00Z'),
+('cuartos', 'C2', 'Ganador O3', 'Ganador O4', '2026-07-10T20:00:00Z'),
+('cuartos', 'C3', 'Ganador O5', 'Ganador O6', '2026-07-11T16:00:00Z'),
+('cuartos', 'C4', 'Ganador O7', 'Ganador O8', '2026-07-11T20:00:00Z'),
+('semifinal', 'S1', 'Ganador C1', 'Ganador C2', '2026-07-14T20:00:00Z'),
+('semifinal', 'S2', 'Ganador C3', 'Ganador C4', '2026-07-15T20:00:00Z'),
+('tercer_puesto', 'TP', 'Perdedor S1', 'Perdedor S2', '2026-07-18T17:00:00Z'),
+('final', 'F', 'Ganador S1', 'Ganador S2', '2026-07-19T19:00:00Z');
