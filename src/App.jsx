@@ -11,6 +11,8 @@ const SUPABASE_ANON_KEY = "sb_publishable_qrGPa8BXRcefAMJfLmVsqw_UEaA2gk6";
 const ADMIN_PIN = "2026"; // cámbialo antes de compartir
 const ENTRY_FEE = 5; // € por participante
 const SPLIT = { first: 0.8, second: 0.2 };
+const BIZUM_NAME = "Yaina";
+const BIZUM_PHONE = "605701277";
 
 /* ---------------- utilidades ---------------- */
 const FLAGS = {
@@ -269,6 +271,9 @@ export default function QuinielaMundial() {
           <div className="mt-2 text-xs" style={{ color: C.dim }}>
             {data.participants.length} participantes · {ENTRY_FEE}€ cada uno · {paidCount} pagados
           </div>
+          <div className="mt-1 text-xs font-semibold" style={{ color: C.gold }}>
+            💸 Bizum al {BIZUM_PHONE} ({BIZUM_NAME})
+          </div>
         </div>
       </header>
 
@@ -289,7 +294,7 @@ export default function QuinielaMundial() {
           const p = await api.addParticipant(name, pin);
           await reload();
           setUser({ id: p.id, name: p.name });
-          notify(`¡Dentro, ${p.name}! Recuerda pasar tus ${ENTRY_FEE}€ al bote.`);
+          notify(`¡Dentro, ${p.name}! Recuerda pasar tus ${ENTRY_FEE}€ al bote por Bizum al ${BIZUM_PHONE} (${BIZUM_NAME}).`);
         }} notify={notify} />
 
         <nav className="flex gap-1 mt-4" role="tablist" style={{ borderBottom: `2px solid ${C.chalk}` }}>
@@ -616,6 +621,7 @@ function Leaderboard({ board, pot }) {
       <div className="mt-4 p-4 rounded-xl text-sm space-y-1" style={{ background: C.panel, border: `1px solid ${C.chalk}`, color: C.dim }}>
         <p style={{ ...cond, color: C.gold, letterSpacing: "0.1em" }} className="uppercase text-xs font-bold">Reglas</p>
         <p>• Entrada: {ENTRY_FEE}€ por persona, todo al bote. Premios: 80% para el 1º y 20% para el 2º.</p>
+        <p>• Pago por Bizum al <strong style={{ color: C.text }}>{BIZUM_PHONE}</strong> (a nombre de {BIZUM_NAME}).</p>
         <p>• 5 puntos por resultado exacto (90' + prórroga) · 3 puntos por acertar quién pasa.</p>
         <p>• Si pronosticas empate, eliges quién pasa en los penales.</p>
         <p>• Desempate final: más resultados exactos; si persiste, se reparte el premio.</p>
