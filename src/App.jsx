@@ -100,11 +100,16 @@ function buildMyBracket(userId, data) {
     const m = bySlot[slot];
     if (!m) continue;
     const src = ([type, ref]) => (res[ref] ? (type === "W" ? res[ref].winner : res[ref].loser) : null);
-    const home = src(def.home);
-    const away = src(def.away);
+    const derivedHome = src(def.home);
+    const derivedAway = src(def.away);
     const pr = myPred(m.id);
-    const stale = !!(pr && home && away && (pr.home_team !== home || pr.away_team !== away));
-    const winner = home && away && pr && !stale ? predWinner(pr, home, away) : null;
+    // los equipos guardados en el pronóstico mandan: el participante puede
+    // editarlos a mano; si no hay pronóstico, se deducen de sus picks previos
+    const home = pr?.home_team || derivedHome;
+    const away = pr?.away_team || derivedAway;
+    const stale = !!(pr && pr.home_team && derivedHome && derivedAway &&
+      (pr.home_team !== derivedHome || pr.away_team !== derivedAway));
+    const winner = pr && home && away ? predWinner(pr, home, away) : null;
     res[slot] = {
       home, away, winner, stale,
       loser: winner ? (winner === home ? away : home) : null,
@@ -554,7 +559,8 @@ function Matches({ data, user, reload, notify }) {
       {user && (
         <p className="text-xs -mb-4" style={{ color: C.dim }}>
           Pronostica los octavos y tu cuadro se irá armando solo: tus ganadores pasan a cuartos,
-          semifinales y final para que dejes la quiniela completa desde ya.
+          semifinales y final. Además, en esas rondas puedes editar los equipos de tu cruce
+          cuando quieras, hasta el inicio de cada partido.
         </p>
       )}
       {rounds.map(([key]) => (
@@ -577,7 +583,8 @@ function Matches({ data, user, reload, notify }) {
         Puntos: <strong style={{ color: C.text }}>5</strong> por resultado exacto ·{" "}
         <strong style={{ color: C.text }}>3</strong> por acertar quién pasa. En cuartos, semis y final
         puntúas con el equipo que tú metiste en cada cruce: si tu equipo pasa de ronda, sumas.
-        Los pronósticos se cierran al pitido inicial; los de los demás solo se ven una vez empezado el partido.
+        Puedes cambiar los equipos y el marcador de esos cruces hasta el pitido inicial;
+        los pronósticos de los demás solo se ven una vez empezado el partido.
       </p>
     </div>
   );
@@ -586,12 +593,14 @@ function Matches({ data, user, reload, notify }) {
 function MatchCard({ m, data, user, reload, notify, entry }) {
   const locked = isLocked(m);
   const isBracket = !!m.slot && m.round !== "octavos";
-  // en rondas del cuadro, cada uno pronostica SU cruce (según sus picks previos)
-  const myHome = isBracket ? entry?.home : m.home_team;
-  const myAway = isBracket ? entry?.away : m.away_team;
-  const ready = !isBracket || (!!myHome && !!myAway);
   const stale = isBracket && entry?.stale;
   const mine = user ? data.predictions.find((x) => x.participant_id === user.id && x.match_id === m.id) : null;
+  // en rondas del cuadro cada uno pronostica SU cruce: por defecto sale de sus
+  // picks previos, pero los equipos son editables hasta el inicio del partido
+  const [th, setTh] = useState(mine?.home_team || entry?.home || "");
+  const [ta, setTa] = useState(mine?.away_team || entry?.away || "");
+  const myHome = isBracket ? th : m.home_team;
+  const myAway = isBracket ? ta : m.away_team;
   const [h, setH] = useState(mine ? String(mine.home_score) : "");
   const [a, setA] = useState(mine ? String(mine.away_score) : "");
   const [adv, setAdv] = useState(mine?.advances || "");
@@ -600,15 +609,32 @@ function MatchCard({ m, data, user, reload, notify, entry }) {
     setH(mine ? String(mine.home_score) : "");
     setA(mine ? String(mine.away_score) : "");
     setAdv(mine?.advances || "");
-  }, [mine?.id, mine?.home_score, mine?.away_score, mine?.advances]);
+    setTh(mine?.home_team || entry?.home || "");
+    setTa(mine?.away_team || entry?.away || "");
+  }, [mine?.id, mine?.home_score, mine?.away_score, mine?.advances,
+      mine?.home_team, mine?.away_team, entry?.home, entry?.away]);
+
+  const teamOptions = useMemo(() => {
+    const s = new Set();
+    for (const x of data.matches)
+      for (const t of [x.home_team, x.away_team]) {
+        if (!t || isPlaceholder(t)) continue;
+        t.split("/").forEach((p) => p.trim() && s.add(p.trim()));
+      }
+    return [...s].sort((x, y) => x.localeCompare(y));
+  }, [data.matches]);
 
   const draw = h !== "" && a !== "" && Number(h) === Number(a);
-  const dirty = stale || (mine
-    ? Number(h) !== mine.home_score || Number(a) !== mine.away_score || (draw ? adv !== (mine.advances || "") : false)
-    : h !== "" && a !== "");
+  const dirty = mine
+    ? Number(h) !== mine.home_score || Number(a) !== mine.away_score ||
+      (draw ? adv !== (mine.advances || "") : false) ||
+      (isBracket && (th !== (mine.home_team || "") || ta !== (mine.away_team || "")))
+    : h !== "" && a !== "";
 
   const save = async () => {
     try {
+      if (isBracket && (!myHome || !myAway)) throw new Error("Elige los dos equipos de tu cruce");
+      if (isBracket && myHome === myAway) throw new Error("Los equipos deben ser distintos");
       if (h === "" || a === "") throw new Error("Pon los dos goles");
       if (draw && !adv) throw new Error("En empate, elige quién pasa (penales)");
       setBusy(true);
@@ -666,35 +692,33 @@ function MatchCard({ m, data, user, reload, notify, entry }) {
       )}
 
       {/* mi pronóstico */}
-      {!locked && user && !ready && (
-        <p className="mt-3 pt-3 text-xs" style={{ borderTop: `1px dashed ${C.chalk}`, color: C.dim }}>
-          🔒 Pronostica primero la ronda anterior: cuando elijas quién pasa, este cruce se armará
-          solo con tus ganadores.
-        </p>
-      )}
-      {!locked && user && ready && (
+      {!locked && user && (
         <div className="mt-3 pt-3 flex flex-wrap items-center gap-2" style={{ borderTop: `1px dashed ${C.chalk}` }}>
           {isBracket && (
-            <div className="w-full text-xs" style={{ color: stale ? C.gold : C.dim }}>
-              Tu cruce: {flag(myHome)} <strong style={{ color: C.text }}>{myHome}</strong> vs{" "}
-              {flag(myAway)} <strong style={{ color: C.text }}>{myAway}</strong>
-              {m.slot === "F" && entry?.winner && !stale && (
-                <> · 🏆 Tu campeón: <strong style={{ color: C.gold }}>{entry.winner}</strong></>
+            <div className="w-full flex flex-wrap items-center gap-2 text-xs" style={{ color: C.dim }}>
+              <span>Tu cruce:</span>
+              <TeamSelect value={th} onChange={setTh} options={teamOptions} label={`equipo 1 de tu ${m.slot}`} />
+              <span>vs</span>
+              <TeamSelect value={ta} onChange={setTa} options={teamOptions} label={`equipo 2 de tu ${m.slot}`} />
+              {m.slot === "F" && entry?.winner && !dirty && (
+                <span>· 🏆 Tu campeón: <strong style={{ color: C.gold }}>{entry.winner}</strong></span>
               )}
-              {stale && " · has cambiado picks anteriores, guarda de nuevo este pronóstico"}
+              {stale && !dirty && (
+                <span style={{ color: C.gold }}>· ya no coincide con tus picks de rondas anteriores</span>
+              )}
             </div>
           )}
           <span className="text-xs" style={{ color: C.dim }}>Mi pronóstico:</span>
-          <ScoreInput value={h} onChange={setH} label={`goles ${myHome}`} />
+          <ScoreInput value={h} onChange={setH} label={`goles ${myHome || "equipo 1"}`} />
           <span style={{ color: C.dim }}>–</span>
-          <ScoreInput value={a} onChange={setA} label={`goles ${myAway}`} />
+          <ScoreInput value={a} onChange={setA} label={`goles ${myAway || "equipo 2"}`} />
           {draw && (
             <select value={adv} onChange={(e) => setAdv(e.target.value)} aria-label="quién pasa en penales"
                     className="px-2 py-1 rounded-md text-xs"
                     style={{ background: C.bg, color: C.text, border: `1px solid ${C.chalk}` }}>
               <option value="">¿Quién pasa?</option>
-              <option value="home">{myHome}</option>
-              <option value="away">{myAway}</option>
+              <option value="home">{myHome || "Equipo 1"}</option>
+              <option value="away">{myAway || "Equipo 2"}</option>
             </select>
           )}
           <button onClick={save} disabled={!dirty || busy}
@@ -744,6 +768,16 @@ const TeamSide = ({ team, align }) => (
     <div className="text-2xl leading-none">{flag(team)}</div>
     <div style={{ ...cond, fontWeight: 600 }} className="text-sm mt-1">{team}</div>
   </div>
+);
+
+const TeamSelect = ({ value, onChange, options, label }) => (
+  <select value={value} onChange={(e) => onChange(e.target.value)} aria-label={label}
+          className="px-2 py-1 rounded-md text-xs font-semibold"
+          style={{ background: C.bg, color: C.text, border: `1px solid ${C.chalk}` }}>
+    <option value="">Elige equipo…</option>
+    {value && !options.includes(value) && <option value={value}>{flag(value)} {value}</option>}
+    {options.map((t) => <option key={t} value={t}>{flag(t)} {t}</option>)}
+  </select>
 );
 
 const ScoreInput = ({ value, onChange, label }) => (
